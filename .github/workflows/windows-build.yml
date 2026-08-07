@@ -63,8 +63,10 @@ jobs:
             if (!(Test-Path -LiteralPath (Join-Path $runtime $dll))) { throw "$dll missing" }
           }
 
+          $bundle = Split-Path $exe
           $zip = Join-Path $PWD 'Xbench误报清理工具-Windows-x64.zip'
-          Compress-Archive -LiteralPath (Split-Path $exe) -DestinationPath $zip -Force
+          python tools/package_windows.py --bundle $bundle --output $zip
+          if ($LASTEXITCODE -ne 0) { throw 'archive creation failed' }
           if ((Get-Item -LiteralPath $zip).Length -lt 1MB) { throw 'zip too small' }
           Get-FileHash -Algorithm SHA256 -LiteralPath $zip
           exit 0

@@ -1,7 +1,7 @@
 from html.parser import HTMLParser
 from pathlib import Path
 
-from tools import build_exe
+from tools import build_exe, package_windows
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,6 +58,34 @@ def test_pyinstaller_keeps_large_unused_modules_excluded(tmp_path):
 
     for module in ("torch", "pandas", "numpy"):
         assert module in cmd
+
+
+def test_windows_archive_preserves_utf8_bundle_paths(tmp_path):
+    bundle = tmp_path / "Xbench误报清理工具"
+    runtime = bundle / "_internal" / "pywin32_system32"
+    runtime.mkdir(parents=True)
+    (bundle / "Xbench误报清理工具.exe").write_bytes(b"exe")
+    (runtime / "pythoncom311.dll").write_bytes(b"dll")
+    output = tmp_path / "Xbench误报清理工具-Windows-x64.zip"
+
+    package_windows.create_archive(bundle, output)
+
+    from zipfile import ZipFile
+
+    with ZipFile(output) as archive:
+        names = archive.namelist()
+        assert "Xbench误报清理工具/Xbench误报清理工具.exe" in names
+        assert all(info.flag_bits & 0x800 for info in archive.infolist())
+        archive.extractall(tmp_path / "extracted")
+
+    assert (
+        tmp_path
+        / "extracted"
+        / "Xbench误报清理工具"
+        / "_internal"
+        / "pywin32_system32"
+        / "pythoncom311.dll"
+    ).is_file()
 
 
 def test_requirements_pin_the_windows_verified_versions():
