@@ -5,13 +5,92 @@ Usage:
     python remove_fp.py --ref <对照文件> --input <待处理文件> [--output <输出路径>]
 
 支持 .xls / .xlsx。复制待处理文件后在其副本上删行，保留原文件所有样式。
-匹配: source_text + target_text 完全一致
+匹配: source_text + target_text + check_type 完全一致
 标记: Comments列含 "误报" / "FE" / "false positive" / "FP"（大小写不敏感）
 """
 
-import sys, os, re, argparse, shutil
+import argparse
+import importlib
+import os
+import re
+import shutil
+import sys
+import tempfile
+import traceback
+from collections import Counter
+from dataclasses import asdict, dataclass
+from typing import Optional
 
-FP_KEYWORDS = ["误报", "FE", "false positive", "FP"]
+FP_SUBSTRING = ["误报", "false positive"]
+FP_TOKENS = ["FE", "FP"]
+FP_KEYWORDS = FP_SUBSTRING + FP_TOKENS
+
+COM_ENGINES = (
+    ("Excel.Application", "Microsoft Excel"),
+    ("Ket.Application", "WPS Spreadsheets"),
+)
+COM_OPERATION_ATTEMPTS = 2
+
+
+@dataclass(frozen=True)
+class ComAttempt:
+    progid: str
+    label: str
+    success: bool
+    version: str = ""
+    error_type: str = ""
+    message: str = ""
+    hresult: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class ComFailure:
+    progid: str
+    label: str
+    stage: str
+    attempt: int
+    error_type: str
+    message: str
+    hresult: Optional[int] = None
+
+
+class ComDependencyError(RuntimeError):
+    pass
+
+
+class ComEngineUnavailableError(RuntimeError):
+    def __init__(self, attempts):
+        self.attempts = tuple(attempts)
+        super().__init__("Excel/WPS COM engines are unavailable")
+
+
+class ComOperationError(RuntimeError):
+    def __init__(self, failures):
+        if isinstance(failures, str):
+            self.failures = ()
+            message = failures
+        else:
+            self.failures = tuple(failures)
+            details = []
+            for failure in self.failures:
+                hresult = (
+                    f", HRESULT {failure.hresult}"
+                    if failure.hresult is not None
+                    else ""
+                )
+                details.append(
+                    f"{failure.label} [{failure.progid}] 第 {failure.attempt} 次 "
+                    f"{failure.stage}: {failure.error_type}: "
+                    f"{failure.message}{hresult}"
+                )
+            message = "；".join(details) or "Excel/WPS COM operation failed"
+        super().__init__(message)
+
+
+class OutputValidationError(RuntimeError):
+    pass
+
+_RE_FP_TOKEN = re.compile(r"(?<![A-Za-z])(?:" + "|".join(FP_TOKENS) + r")(?![A-Za-z])", re.I)
 
 _RE_DATA_ROW = re.compile(r".+\s+\(\d+\)$")
 _RE_TERM_PAIR = re.compile(r"\([^)]*/.+\)")
@@ -77,7 +156,11 @@ def is_data_row(a):
 
 
 def is_fp(comment):
-    return any(kw.lower() in clean(comment).lower() for kw in FP_KEYWORDS)
+    v = clean(comment)
+    low = v.lower()
+    if any(kw.lower() in low for kw in FP_SUBSTRING):
+        return True
+    return bool(_RE_FP_TOKEN.search(v))
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -200,39 +283,578 @@ def find_rows_to_delete(row_info, fp_triples):
 # Deletion (format-specific, preserves formatting)
 # ═══════════════════════════════════════════════════════════════
 
-def delete_rows_xls(filepath, delete_set_0idx):
-    """Delete rows from .xls using Excel COM (preserves all formatting)."""
-    import win32com.client
-    for progid in ("Excel.Application", "Ket.Application"):
+def load_com_modules():
+    modules = {}
+    for name in ("pywintypes", "pythoncom", "win32com.client"):
         try:
-            excel = win32com.client.Dispatch(progid)
-            break
-        except Exception:
-            continue
-    else:
-        raise RuntimeError("No Excel COM available")
-    excel.Visible = False
-    excel.DisplayAlerts = False
-    filepath = os.path.abspath(filepath)
+            modules[name] = importlib.import_module(name)
+        except (ImportError, OSError) as exc:
+            raise ComDependencyError(
+                f"pywin32 组件加载失败：{name}: {exc}"
+            ) from exc
+    pythoncom = modules["pythoncom"]
+    client = modules["win32com.client"]
+    for name in ("CoInitialize", "CoUninitialize"):
+        if not callable(getattr(pythoncom, name, None)):
+            raise ComDependencyError(f"pywin32 组件缺少必要接口：pythoncom.{name}")
+    if not any(
+        callable(getattr(client, name, None))
+        for name in ("DispatchEx", "Dispatch")
+    ):
+        raise ComDependencyError(
+            "pywin32 组件缺少必要接口：win32com.client.DispatchEx/Dispatch"
+        )
+    return pythoncom, client
+
+
+def _exception_hresult(exc):
+    for attr in ("hresult", "winerror"):
+        value = getattr(exc, attr, None)
+        if isinstance(value, int):
+            return value
+    if exc.args and isinstance(exc.args[0], int):
+        return exc.args[0]
+    return None
+
+
+def _failed_com_attempt(progid, label, exc):
+    return ComAttempt(
+        progid=progid,
+        label=label,
+        success=False,
+        error_type=type(exc).__name__,
+        message=str(exc),
+        hresult=_exception_hresult(exc),
+    )
+
+
+def _com_failure(progid, label, stage, attempt, exc):
+    return ComFailure(
+        progid=progid,
+        label=label,
+        stage=stage,
+        attempt=attempt,
+        error_type=type(exc).__name__,
+        message=str(exc),
+        hresult=_exception_hresult(exc),
+    )
+
+
+def _failure_from_attempt(attempt, operation_attempt):
+    return ComFailure(
+        progid=attempt.progid,
+        label=attempt.label,
+        stage="create",
+        attempt=operation_attempt,
+        error_type=attempt.error_type,
+        message=attempt.message,
+        hresult=attempt.hresult,
+    )
+
+
+def _dispatch_com_application(client, progid):
+    dispatch = getattr(client, "DispatchEx", None)
+    if dispatch is None:
+        dispatch = client.Dispatch
+    return dispatch(progid)
+
+
+def _try_com_engine(client, progid, label):
     try:
-        wb = excel.Workbooks.Open(filepath)
-        ws = wb.Worksheets(1)
-        for r in sorted(delete_set_0idx, reverse=True):
-            ws.Rows(r + 1).Delete()
-        wb.Save()
-        wb.Close()
+        app = _dispatch_com_application(client, progid)
+    except Exception as exc:
+        return None, _failed_com_attempt(progid, label, exc)
+
+    try:
+        version = clean(getattr(app, "Version", ""))
+    except Exception as exc:
+        return app, ComAttempt(
+            progid=progid,
+            label=label,
+            success=True,
+            error_type=type(exc).__name__,
+            message=str(exc),
+            hresult=_exception_hresult(exc),
+        )
+    return app, ComAttempt(
+        progid=progid,
+        label=label,
+        success=True,
+        version=version,
+    )
+
+
+def create_com_application(client):
+    attempts = []
+    for progid, label in COM_ENGINES:
+        app, attempt = _try_com_engine(client, progid, label)
+        attempts.append(attempt)
+        if app is not None:
+            return app, attempt
+    raise ComEngineUnavailableError(attempts)
+
+
+def diagnose_com_environment():
+    report = {
+        "interpreter": sys.executable,
+        "frozen": bool(getattr(sys, "frozen", False)),
+        "environment": {
+            "PYTHONHOME": "set" if os.environ.get("PYTHONHOME") else "unset",
+            "PYTHONPATH": "set" if os.environ.get("PYTHONPATH") else "unset",
+        },
+        "dependency_ok": True,
+        "dependency_error": "",
+        "attempts": [],
+    }
+
+    try:
+        pythoncom, client = load_com_modules()
+    except ComDependencyError as exc:
+        report["dependency_ok"] = False
+        report["dependency_error"] = str(exc)
+        return report
+
+    initialized = False
+    try:
+        pythoncom.CoInitialize()
+        initialized = True
+        for progid, label in COM_ENGINES:
+            app, attempt = _try_com_engine(client, progid, label)
+            if app is not None:
+                try:
+                    app.Quit()
+                except Exception as exc:
+                    attempt = ComAttempt(
+                        progid=attempt.progid,
+                        label=attempt.label,
+                        success=False,
+                        version=attempt.version,
+                        error_type=type(exc).__name__,
+                        message=f"Quit 失败：{exc}",
+                        hresult=_exception_hresult(exc),
+                    )
+                finally:
+                    app = None
+            report["attempts"].append(asdict(attempt))
+    except Exception as exc:
+        report["dependency_ok"] = False
+        report["dependency_error"] = f"pythoncom 初始化失败：{exc}"
     finally:
-        excel.Quit()
+        if initialized:
+            pythoncom.CoUninitialize()
+    return report
+
+
+def format_com_diagnostic(report):
+    environment = report["environment"]
+    lines = [
+        "COM 诊断",
+        f"解释器：{report['interpreter']}",
+        f"运行方式：{'打包版' if report['frozen'] else '宿主 Python'}",
+        f"PYTHONHOME：{'已设置' if environment['PYTHONHOME'] == 'set' else '未设置'}",
+        f"PYTHONPATH：{'已设置' if environment['PYTHONPATH'] == 'set' else '未设置'}",
+    ]
+    if not report["dependency_ok"]:
+        lines.append(f"pywin32：异常 - {report['dependency_error']}")
+        return "\n".join(lines)
+
+    lines.append("pywin32：正常")
+    for attempt in report["attempts"]:
+        engine = f"{attempt['label']} [{attempt['progid']}]"
+        if attempt["success"]:
+            version = f"，版本 {attempt['version']}" if attempt["version"] else ""
+            warning = (
+                f"；版本读取警告 - {attempt['error_type']}: {attempt['message']}"
+                if attempt["error_type"]
+                else ""
+            )
+            lines.append(f"{engine}：可创建{version}{warning}")
+        else:
+            hresult = (
+                f"，HRESULT {attempt['hresult']}"
+                if attempt["hresult"] is not None
+                else ""
+            )
+            lines.append(
+                f"{engine}：不可用 - {attempt['error_type']}: "
+                f"{attempt['message']}{hresult}"
+            )
+    return "\n".join(lines)
+
+
+def expected_data_counter(row_info, delete_set):
+    return Counter(
+        (st, tt, ct)
+        for row, kind, st, tt, ct in row_info
+        if kind == "data" and row not in delete_set
+    )
+
+
+def workbook_content_signature_xlrd(wb):
+    signature = []
+    for ws in wb.sheets():
+        rows = []
+        for row in range(ws.nrows):
+            cells = []
+            for column in range(ws.ncols):
+                cell = ws.cell(row, column)
+                cells.append((cell.ctype, cell.value))
+            rows.append(tuple(cells))
+        signature.append((ws.name, tuple(rows)))
+    return tuple(signature)
+
+
+def expected_workbook_content(signature, delete_set):
+    if not signature:
+        return signature
+    first_name, first_rows = signature[0]
+    first_rows = tuple(
+        row for index, row in enumerate(first_rows) if index not in delete_set
+    )
+    return ((first_name, first_rows),) + signature[1:]
+
+
+def validate_xls_output(
+    filepath,
+    expected_total_rows,
+    expected_counter,
+    expected_content=None,
+):
+    import xlrd
+
+    wb = None
+    try:
+        wb = xlrd.open_workbook(filepath)
+        ws = wb.sheet_by_index(0)
+        if ws.nrows != expected_total_rows:
+            raise OutputValidationError(
+                f"row count mismatch: expected {expected_total_rows}, got {ws.nrows}"
+            )
+        actual = expected_data_counter(classify_rows_xlrd(ws), set())
+        if actual != expected_counter:
+            missing = expected_counter - actual
+            unexpected = actual - expected_counter
+            raise OutputValidationError(
+                f"data mismatch: missing={sum(missing.values())}, "
+                f"unexpected={sum(unexpected.values())}"
+            )
+        if (
+            expected_content is not None
+            and workbook_content_signature_xlrd(wb) != expected_content
+        ):
+            raise OutputValidationError("cell content mismatch")
+    except OutputValidationError:
+        raise
+    except Exception as exc:
+        raise OutputValidationError(f"cannot read saved output: {exc}") from exc
+    finally:
+        if wb is not None:
+            wb.release_resources()
+
+
+def _temporary_sibling_path(filepath, purpose):
+    absolute = os.path.abspath(filepath)
+    directory = os.path.dirname(absolute)
+    stem, extension = os.path.splitext(os.path.basename(absolute))
+    fd, path = tempfile.mkstemp(
+        prefix=f".{stem}.{purpose}-",
+        suffix=extension,
+        dir=directory,
+    )
+    os.close(fd)
+    return path
+
+
+def _remove_if_exists(path):
+    if path and os.path.exists(path):
+        try:
+            os.remove(path)
+        except OSError as exc:
+            return exc
+    return None
+
+
+def _remove_tree(path):
+    if path and os.path.exists(path):
+        try:
+            shutil.rmtree(path)
+        except OSError as exc:
+            return exc
+    return None
+
+
+def delete_rows_xls(filepath, delete_set_0idx):
+    """Delete .xls rows through Excel, then WPS, using an isolated copy per attempt."""
+    pythoncom, client = load_com_modules()
+    initialized = False
+    dispatch_attempts = []
+    failures = []
+    pending_cleanup = []
+    created_any_engine = False
+    successful_attempt = None
+    successful_operation_attempt = None
+    commit_candidate = None
+    stop_after_attempt = False
+
+    def cleanup_attempt_dir(path, progid, label, operation_attempt):
+        cleanup_error = _remove_tree(path)
+        if cleanup_error is not None:
+            pending_cleanup.append(
+                (path, progid, label, operation_attempt)
+            )
+
+    try:
+        try:
+            pythoncom.CoInitialize()
+        except Exception as exc:
+            raise ComDependencyError(f"pythoncom 初始化失败：{exc}") from exc
+        initialized = True
+
+        for progid, label in COM_ENGINES:
+            for operation_attempt in range(1, COM_OPERATION_ATTEMPTS + 1):
+                try:
+                    attempt_dir = tempfile.mkdtemp(prefix="xbench-com-")
+                except Exception as exc:
+                    failures.append(
+                        _com_failure(
+                            progid,
+                            label,
+                            "temp_prepare",
+                            operation_attempt,
+                            exc,
+                        )
+                    )
+                    stop_after_attempt = True
+                    break
+
+                extension = os.path.splitext(filepath)[1]
+                attempt_path = os.path.join(attempt_dir, f"workbook{extension}")
+                try:
+                    shutil.copy2(filepath, attempt_path)
+                except Exception as exc:
+                    failures.append(
+                        _com_failure(
+                            progid,
+                            label,
+                            "temp_prepare",
+                            operation_attempt,
+                            exc,
+                        )
+                    )
+                    cleanup_attempt_dir(
+                        attempt_dir,
+                        progid,
+                        label,
+                        operation_attempt,
+                    )
+                    stop_after_attempt = True
+                    break
+
+                app, attempt = _try_com_engine(client, progid, label)
+                dispatch_attempts.append(attempt)
+                if app is None:
+                    failures.append(_failure_from_attempt(attempt, operation_attempt))
+                    cleanup_attempt_dir(
+                        attempt_dir,
+                        progid,
+                        label,
+                        operation_attempt,
+                    )
+                    break
+
+                created_any_engine = True
+                workbook = None
+                worksheet = None
+                operation_succeeded = False
+                resource_cleanup_failed = False
+                stage = "configure"
+                try:
+                    app.Visible = False
+                    app.DisplayAlerts = False
+                    stage = "open"
+                    workbook = app.Workbooks.Open(os.path.abspath(attempt_path))
+                    stage = "worksheet"
+                    worksheet = workbook.Worksheets(1)
+                    stage = "delete"
+                    for row in sorted(delete_set_0idx, reverse=True):
+                        worksheet.Rows(row + 1).Delete()
+                    stage = "save"
+                    workbook.Save()
+                    operation_succeeded = True
+                except Exception as exc:
+                    failures.append(
+                        _com_failure(
+                            progid,
+                            label,
+                            stage,
+                            operation_attempt,
+                            exc,
+                        )
+                    )
+                finally:
+                    worksheet = None
+                    if workbook is not None:
+                        try:
+                            workbook.Close(SaveChanges=False)
+                        except Exception as exc:
+                            failures.append(
+                                _com_failure(
+                                    progid,
+                                    label,
+                                    "close",
+                                    operation_attempt,
+                                    exc,
+                                )
+                            )
+                            resource_cleanup_failed = True
+                        finally:
+                            workbook = None
+                    try:
+                        app.Quit()
+                    except Exception as exc:
+                        failures.append(
+                            _com_failure(
+                                progid,
+                                label,
+                                "quit",
+                                operation_attempt,
+                                exc,
+                            )
+                        )
+                        resource_cleanup_failed = True
+                    finally:
+                        app = None
+
+                if operation_succeeded and not resource_cleanup_failed:
+                    try:
+                        commit_candidate = _temporary_sibling_path(
+                            filepath,
+                            "com-result",
+                        )
+                        shutil.copy2(attempt_path, commit_candidate)
+                        successful_attempt = attempt
+                        successful_operation_attempt = operation_attempt
+                    except Exception as exc:
+                        failures.append(
+                            _com_failure(
+                                progid,
+                                label,
+                                "commit_prepare",
+                                operation_attempt,
+                                exc,
+                            )
+                        )
+                        candidate_cleanup_error = _remove_if_exists(
+                            commit_candidate
+                        )
+                        if candidate_cleanup_error is not None:
+                            failures.append(
+                                _com_failure(
+                                    progid,
+                                    label,
+                                    "temp_cleanup",
+                                    operation_attempt,
+                                    candidate_cleanup_error,
+                                )
+                            )
+                        commit_candidate = None
+                        stop_after_attempt = True
+
+                cleanup_attempt_dir(
+                    attempt_dir,
+                    progid,
+                    label,
+                    operation_attempt,
+                )
+
+                if resource_cleanup_failed or stop_after_attempt:
+                    stop_after_attempt = True
+                    break
+                if successful_attempt is not None:
+                    break
+
+            if stop_after_attempt or successful_attempt is not None:
+                break
+    finally:
+        if initialized:
+            try:
+                pythoncom.CoUninitialize()
+            except Exception as exc:
+                failures.append(
+                    _com_failure(
+                        "pythoncom",
+                        "pywin32 COM runtime",
+                        "uninitialize",
+                        1,
+                        exc,
+                    )
+                )
+                stop_after_attempt = True
+
+    remaining_cleanup = []
+    for path, progid, label, operation_attempt in pending_cleanup:
+        cleanup_error = _remove_tree(path)
+        if cleanup_error is not None:
+            failures.append(
+                _com_failure(
+                    progid,
+                    label,
+                    "temp_cleanup",
+                    operation_attempt,
+                    RuntimeError(f"{path}: {cleanup_error}"),
+                )
+            )
+            remaining_cleanup.append(
+                (path, progid, label, operation_attempt)
+            )
+    pending_cleanup = remaining_cleanup
+
+    if successful_attempt is not None and not stop_after_attempt and not pending_cleanup:
+        try:
+            os.replace(commit_candidate, filepath)
+        except Exception as exc:
+            failures.append(
+                _com_failure(
+                    successful_attempt.progid,
+                    successful_attempt.label,
+                    "commit",
+                    successful_operation_attempt,
+                    exc,
+                )
+            )
+        else:
+            return successful_attempt
+
+    candidate_cleanup_error = _remove_if_exists(commit_candidate)
+    if candidate_cleanup_error is not None:
+        failures.append(
+            _com_failure(
+                successful_attempt.progid if successful_attempt else "filesystem",
+                successful_attempt.label if successful_attempt else "Temporary output",
+                "temp_cleanup",
+                successful_operation_attempt or 1,
+                candidate_cleanup_error,
+            )
+        )
+
+    if not created_any_engine and not pending_cleanup and all(
+        failure.stage == "create" for failure in failures
+    ):
+        raise ComEngineUnavailableError(dispatch_attempts)
+    raise ComOperationError(failures)
 
 
 def delete_rows_xlsx(filepath, delete_set_0idx):
     """Delete rows from .xlsx using openpyxl (preserves formatting)."""
     import openpyxl
-    wb = openpyxl.load_workbook(filepath)
-    ws = _pick_sheet_openpyxl(wb)
-    for r in sorted(delete_set_0idx, reverse=True):
-        ws.delete_rows(r + 1)
-    wb.save(filepath)
+    wb = openpyxl.load_workbook(filepath, rich_text=True)
+    try:
+        ws = _pick_sheet_openpyxl(wb)
+        for r in sorted(delete_set_0idx, reverse=True):
+            ws.delete_rows(r + 1)
+        wb.save(filepath)
+    finally:
+        wb.close()
 
 
 def _pick_sheet_openpyxl(wb):
@@ -243,56 +865,89 @@ def _pick_sheet_openpyxl(wb):
 
 
 # ═══════════════════════════════════════════════════════════════
-# Main
+# Processing
 # ═══════════════════════════════════════════════════════════════
 
-def main():
-    sys.stdout.reconfigure(encoding='utf-8')
+def _paths_refer_to_same_file(left, right):
+    left_key = os.path.normcase(os.path.realpath(os.path.abspath(left)))
+    right_key = os.path.normcase(os.path.realpath(os.path.abspath(right)))
+    if left_key == right_key:
+        return True
+    try:
+        return os.path.samefile(left, right)
+    except (FileNotFoundError, OSError):
+        return False
 
-    parser = argparse.ArgumentParser(description='从Xbench报告中删除对照文件标记为误报的条目')
-    parser.add_argument('--ref', required=True, help='对照文件（Comments列含误报标注）')
-    parser.add_argument('--input', required=True, help='待处理文件')
-    parser.add_argument('--output', help='输出路径（默认: 输入_cleaned.ext）')
-    args = parser.parse_args()
 
-    ref_ext = os.path.splitext(args.ref)[1].lower()
-    input_ext = os.path.splitext(args.input)[1].lower()
+def _validate_output_target(ref_path, input_path, output_path, input_ext):
+    output_ext = os.path.splitext(output_path)[1].lower()
+    if output_ext != input_ext:
+        raise ValueError(
+            f"输出文件扩展名必须与输入一致：需要 {input_ext}，实际 {output_ext or '无'}"
+        )
+    if _paths_refer_to_same_file(output_path, input_path):
+        raise ValueError("输出路径不能与待处理文件相同")
+    if _paths_refer_to_same_file(output_path, ref_path):
+        raise ValueError("输出路径不能与对照文件相同")
+
+
+def process_files(ref_path, input_path, output_path=None):
+    ref_path = os.fspath(ref_path)
+    input_path = os.fspath(input_path)
+    if not os.path.exists(ref_path):
+        raise FileNotFoundError(ref_path)
+    if not os.path.exists(input_path):
+        raise FileNotFoundError(input_path)
+
+    ref_ext = os.path.splitext(ref_path)[1].lower()
+    input_ext = os.path.splitext(input_path)[1].lower()
+    if ref_ext not in ('.xls', '.xlsx') or input_ext not in ('.xls', '.xlsx'):
+        raise ValueError("Unsupported file type")
     is_xls = input_ext == '.xls'
 
-    if not args.output:
-        base, ext = os.path.splitext(args.input)
-        args.output = f"{base}_cleaned{ext}"
+    if not output_path:
+        base, ext = os.path.splitext(input_path)
+        output_path = f"{base}_cleaned{ext}"
+    output_path = os.fspath(output_path)
+    _validate_output_target(ref_path, input_path, output_path, input_ext)
 
     # ── 1. 提取对照文件 FP triples ──
     if ref_ext == '.xls':
         import xlrd
-        wb = xlrd.open_workbook(args.ref)
+        wb = xlrd.open_workbook(ref_path)
         ws = wb.sheet_by_index(0)
         fp_triples = get_fp_triples_xlrd(ws)
         wb.release_resources()
     else:
         import openpyxl
-        wb = openpyxl.load_workbook(args.ref, data_only=True)
+        wb = openpyxl.load_workbook(ref_path, data_only=True)
         ws = _pick_sheet_openpyxl(wb)
         fp_triples = get_fp_triples_openpyxl(ws)
         wb.close()
 
-    print(f'对照文件误报条目: {len(fp_triples)} 组 (st,tt,check_type)')
-
     if not fp_triples:
-        print('对照文件中无匹配标记，无需处理。')
-        return
+        return {
+            "fp_count": 0,
+            "deleted_rows": 0,
+            "data_deleted": 0,
+            "header_deleted": 0,
+            "output_path": output_path,
+            "skipped_reason": "no_fp",
+        }
 
     # ── 2. 分析待处理文件，找出要删的行 ──
+    input_total_rows = None
     if is_xls:
         import xlrd
-        wb = xlrd.open_workbook(args.input)
+        wb = xlrd.open_workbook(input_path)
         ws = wb.sheet_by_index(0)
+        input_total_rows = ws.nrows
         row_info = classify_rows_xlrd(ws)
+        input_content = workbook_content_signature_xlrd(wb)
         wb.release_resources()
     else:
         import openpyxl
-        wb = openpyxl.load_workbook(args.input)
+        wb = openpyxl.load_workbook(input_path)
         ws = _pick_sheet_openpyxl(wb)
         row_info = classify_rows_openpyxl(ws)
         wb.close()
@@ -300,23 +955,194 @@ def main():
     delete_set = find_rows_to_delete(row_info, fp_triples)
 
     if not delete_set:
-        print('待处理文件中无匹配行，无需删除。')
-        return
+        return {
+            "fp_count": len(fp_triples),
+            "deleted_rows": 0,
+            "data_deleted": 0,
+            "header_deleted": 0,
+            "output_path": output_path,
+            "skipped_reason": "no_match",
+        }
 
     data_deleted = sum(1 for e in row_info if e[1] == 'data' and e[0] in delete_set)
     header_deleted = sum(1 for e in row_info if e[1] == 'header' and e[0] in delete_set)
-    print(f'删除: {len(delete_set)} 行 (数据行 {data_deleted} + 孤立标题行 {header_deleted})')
-
-    # ── 3. 复制待处理文件 → 在副本上删行 ──
-    shutil.copy2(args.input, args.output)
 
     if is_xls:
-        delete_rows_xls(args.output, delete_set)
-    else:
-        delete_rows_xlsx(args.output, delete_set)
+        expected_total_rows = input_total_rows - len(delete_set)
+        expected_counter = expected_data_counter(row_info, delete_set)
+        expected_content = expected_workbook_content(input_content, delete_set)
 
-    print(f'输出 → {args.output}')
+    # ── 3. 临时副本删行并校验 → 成功后替换最终输出 ──
+    staging_path = _temporary_sibling_path(output_path, "tmp")
+    try:
+        shutil.copy2(input_path, staging_path)
+        if is_xls:
+            delete_rows_xls(staging_path, delete_set)
+            validate_xls_output(
+                staging_path,
+                expected_total_rows,
+                expected_counter,
+                expected_content,
+            )
+        else:
+            delete_rows_xlsx(staging_path, delete_set)
+        os.replace(staging_path, output_path)
+        staging_path = None
+    except Exception as exc:
+        cleanup_error = _remove_if_exists(staging_path)
+        if cleanup_error is not None:
+            raise RuntimeError(
+                f"{exc}；临时文件清理失败：{staging_path}: {cleanup_error}"
+            ) from exc
+        raise
+
+    return {
+        "fp_count": len(fp_triples),
+        "deleted_rows": len(delete_set),
+        "data_deleted": data_deleted,
+        "header_deleted": header_deleted,
+        "output_path": output_path,
+        "skipped_reason": "",
+    }
+
+
+# ═══════════════════════════════════════════════════════════════
+# User-facing helpers + Main
+# ═══════════════════════════════════════════════════════════════
+
+def normalize_drag_path(raw):
+    return str(raw or "").strip().strip('"').strip("'").strip()
+
+
+def default_output_path(input_path):
+    base, ext = os.path.splitext(input_path)
+    return f"{base}_cleaned{ext}"
+
+
+def friendly_error_message(exc):
+    text = str(exc)
+    if isinstance(exc, FileNotFoundError):
+        return f"文件不存在：{text}"
+    if isinstance(exc, PermissionError):
+        return "文件无法写入。请关闭文件后重试。"
+    if isinstance(exc, ComDependencyError):
+        return (
+            "pywin32 组件不完整或加载失败。请运行 --diagnose-com；"
+            f"详情：{text}"
+        )
+    if isinstance(exc, ComEngineUnavailableError):
+        return (
+            "Excel/WPS COM 无法启动。请运行 --diagnose-com，检查办公软件、"
+            "COM 注册和系统策略。"
+        )
+    if isinstance(exc, ComOperationError):
+        return f"Excel/WPS 已启动，但打开或保存文件失败。请关闭文件后重试。详情：{text}"
+    if isinstance(exc, OutputValidationError):
+        return f"输出校验失败，本次临时结果已删除，已有输出未被覆盖：{text}"
+    if "Unsupported file type" in text:
+        return "文件格式不支持。请使用 .xls 或 .xlsx 文件。"
+    return f"处理失败：{text}"
+
+
+def run_clean(ref_path, input_path, output_path=None):
+    stats = process_files(ref_path, input_path, output_path)
+    if stats.get("skipped_reason") == "no_fp":
+        return 0, "对照文件没有找到误报标记，无需处理。"
+    if stats.get("skipped_reason") == "no_match":
+        return 0, "待处理文件没有匹配到可删除条目，无需处理。"
+    return 0, (
+        f"已完成：删除 {stats['deleted_rows']} 行，"
+        f"结果文件：{stats['output_path']}"
+    )
+
+
+def _ask_path(label):
+    print(label)
+    print("可直接把文件拖到此窗口，然后按回车。")
+    return normalize_drag_path(input("> "))
+
+
+def interactive_main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    print("=" * 42)
+    print("Xbench 误报清理工具")
+    print("=" * 42)
+    print("原文件不会被修改。")
+    print()
+
+    try:
+        ref_path = _ask_path("1/2 请选择对照文件（Comments 中有误报标记）")
+        input_path = _ask_path("2/2 请选择待处理文件")
+        print()
+        print("处理中，请稍候...")
+        code, message = run_clean(ref_path, input_path)
+        print()
+        print(message)
+        print()
+        input("按回车关闭窗口。")
+        return code
+    except Exception as exc:
+        print()
+        print(friendly_error_message(exc))
+        if os.environ.get("XBENCH_DEBUG"):
+            traceback.print_exc()
+        print()
+        input("按回车关闭窗口。")
+        return 1
+
+
+def cli_main(argv=None):
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding='utf-8')
+
+    parser = argparse.ArgumentParser(description='从Xbench报告中删除对照文件标记为误报的条目')
+    parser.add_argument('--ref', help='对照文件（Comments列含误报标注）')
+    parser.add_argument('--input', help='待处理文件')
+    parser.add_argument('--output', help='输出路径（默认: 输入_cleaned.ext）')
+    parser.add_argument(
+        '--diagnose-com',
+        action='store_true',
+        help='只检查 pywin32 与 Excel/WPS COM，不处理文件',
+    )
+    args = parser.parse_args(argv)
+
+    if args.diagnose_com:
+        report = diagnose_com_environment()
+        print(format_com_diagnostic(report))
+        return 0 if (
+            report["dependency_ok"]
+            and any(attempt["success"] for attempt in report["attempts"])
+        ) else 1
+    if not args.ref or not args.input:
+        parser.error("--ref 和 --input 必须同时提供")
+
+    try:
+        stats = process_files(args.ref, args.input, args.output)
+    except Exception as exc:
+        print(friendly_error_message(exc), file=sys.stderr)
+        if os.environ.get("XBENCH_DEBUG"):
+            traceback.print_exc()
+        return 1
+
+    print(f"对照文件误报条目: {stats['fp_count']} 组 (st,tt,check_type)")
+    if stats.get("skipped_reason") == "no_fp":
+        print('对照文件中无匹配标记，无需处理。')
+        return 0
+    if stats.get("skipped_reason") == "no_match":
+        print('待处理文件中无匹配行，无需删除。')
+        return 0
+
+    print(f"删除: {stats['deleted_rows']} 行 (数据行 {stats['data_deleted']} + 孤立标题行 {stats['header_deleted']})")
+    print(f"输出 → {stats['output_path']}")
+    return 0
+
+
+def main():
+    if len(sys.argv) == 1:
+        return interactive_main()
+    return cli_main()
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())
