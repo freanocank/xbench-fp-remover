@@ -88,6 +88,14 @@ def test_windows_archive_preserves_utf8_bundle_paths(tmp_path):
     ).is_file()
 
 
+def test_windows_workflow_uses_ascii_artifact_filename():
+    workflow = (ROOT / ".github" / "workflows" / "windows-build.yml").read_text(
+        encoding="utf-8"
+    )
+
+    assert "path: xbench-fp-remover-windows-x64.zip" in workflow
+
+
 def test_requirements_pin_the_windows_verified_versions():
     runtime = (ROOT / "requirements.txt").read_text(encoding="utf-8")
     build = (ROOT / "requirements-build.txt").read_text(encoding="utf-8")
