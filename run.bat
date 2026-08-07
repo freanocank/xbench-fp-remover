@@ -1,75 +1,70 @@
 @echo off
+setlocal
 chcp 65001 >nul
 title Xbench 误报清理工具
+cd /d "%~dp0"
+
+set "PYTHONHOME="
+set "PYTHONPATH="
+set "EXE=%~dp0dist\Xbench误报清理工具\Xbench误报清理工具.exe"
+set "VENV=%~dp0.venv"
+set "VENV_PYTHON=%~dp0.venv\Scripts\python.exe"
 
 echo ================================================
-echo   Xbench 误报清理工具  v1.0
+echo   Xbench 误报清理工具
 echo ================================================
 echo.
 
-:: ---------- 检查 Python ----------
-python --version >nul 2>&1
-if errorlevel 1 (
-    echo [错误] 未找到 Python。
-    echo 请从 https://www.python.org/downloads/ 安装 Python 3.9+
-    echo 安装时勾选 "Add Python to PATH"
-    echo.
-    pause
-    exit /b 1
-)
+if exist "%EXE%" goto run_exe
 
-:: ---------- 安装依赖 ----------
-echo [1/3] 检查并安装依赖...
-pip install -q -r "%~dp0requirements.txt"
-if errorlevel 1 (
-    echo [错误] 依赖安装失败，请检查网络或手动运行：
-    echo   pip install xlrd openpyxl pywin32
-    echo.
-    pause
-    exit /b 1
-)
-echo       依赖已就绪。
+echo 未找到已打包的 exe，改用 Python 备用方式启动。
 echo.
 
-:: ---------- 输入文件路径 ----------
-echo [2/3] 输入文件路径
-echo       提示：可以直接把文件拖入此窗口，路径会自动填入
-echo.
-set /p REF_FILE=  对照文件（含误报标注的文件）:
-set /p INPUT_FILE=  待处理文件（要清理的文件）  :
-echo.
+if exist "%VENV_PYTHON%" goto install_runtime
 
-:: 去掉拖入时自动加的引号
-set REF_FILE=%REF_FILE:"=%
-set INPUT_FILE=%INPUT_FILE:"=%
+where py >nul 2>nul
+if not errorlevel 1 goto create_venv_with_py
 
-:: 检查文件是否存在
-if not exist "%REF_FILE%" (
-    echo [错误] 对照文件不存在: %REF_FILE%
-    pause
-    exit /b 1
-)
-if not exist "%INPUT_FILE%" (
-    echo [错误] 待处理文件不存在: %INPUT_FILE%
-    pause
-    exit /b 1
-)
+where python >nul 2>nul
+if not errorlevel 1 goto create_venv_with_python
 
-:: ---------- 运行脚本 ----------
-echo [3/3] 处理中，请稍候...
-echo.
-python "%~dp0remove_fp.py" --ref "%REF_FILE%" --input "%INPUT_FILE%"
-set RESULT=%errorlevel%
-
-echo.
-if %RESULT% equ 0 (
-    echo ================================================
-    echo   [完成] 已生成清理后文件（文件名含 _cleaned）
-    echo ================================================
-) else (
-    echo ================================================
-    echo   [失败] 处理出错，请截图上方错误信息反馈给技术人员
-    echo ================================================
-)
+echo 未找到 Python，也未找到 exe。
+echo 请双击 dist\Xbench误报清理工具\Xbench误报清理工具.exe
+echo 或联系技术人员生成 exe。
 echo.
 pause
+endlocal & exit /b 1
+
+:create_venv_with_py
+py -3 -m venv "%VENV%"
+goto check_venv
+
+:create_venv_with_python
+python -m venv "%VENV%"
+
+:check_venv
+if exist "%VENV_PYTHON%" goto install_runtime
+echo Python 隔离环境创建失败。
+echo 请删除 .venv 后重试，或联系技术人员生成 exe。
+echo.
+pause
+endlocal & exit /b 1
+
+:install_runtime
+echo 检查组件...
+"%VENV_PYTHON%" -m pip install -q -r "%~dp0requirements.txt"
+if errorlevel 1 (
+    echo 组件安装失败。请检查网络、磁盘空间、权限或删除 .venv 后重试。
+    echo.
+    pause
+    endlocal & exit /b 1
+)
+
+"%VENV_PYTHON%" "%~dp0remove_fp.py" %*
+set "RC=%errorlevel%"
+endlocal & exit /b %RC%
+
+:run_exe
+"%EXE%" %*
+set "RC=%errorlevel%"
+endlocal & exit /b %RC%

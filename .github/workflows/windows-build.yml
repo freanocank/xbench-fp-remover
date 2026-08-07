@@ -1,0 +1,79 @@
+name: Windows distribution
+
+"on":
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: "1"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          architecture: x64
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-test.txt
+            requirements-build.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt -r requirements-test.txt -r requirements-build.txt
+          python -c "import pywintypes, pythoncom, win32timezone, win32com.client"
+
+      - name: Run tests
+        run: python -m pytest -q
+
+      - name: Build Windows application
+        run: python tools/build_exe.py
+
+      - name: Validate and archive distribution
+        shell: pwsh
+        run: |
+          $exe = Join-Path $PWD 'dist\Xbench误报清理工具\Xbench误报清理工具.exe'
+          if (!(Test-Path -LiteralPath $exe)) { throw 'exe missing' }
+          & $exe --help
+          if ($LASTEXITCODE -ne 0) { throw 'help smoke failed' }
+
+          $diagnostic = & $exe --diagnose-com 2>&1
+          $diagnosticExit = $LASTEXITCODE
+          $diagnosticText = $diagnostic -join "`n"
+          Write-Host $diagnosticText
+          if ($diagnosticText -notmatch 'pywin32：正常') { throw 'frozen pywin32 failed' }
+          if ($diagnosticExit -notin 0, 1) { throw "unexpected diagnostic exit $diagnosticExit" }
+
+          $runtime = Join-Path (Split-Path $exe) '_internal\pywin32_system32'
+          foreach ($dll in 'pythoncom311.dll', 'pywintypes311.dll') {
+            if (!(Test-Path -LiteralPath (Join-Path $runtime $dll))) { throw "$dll missing" }
+          }
+
+          $zip = Join-Path $PWD 'Xbench误报清理工具-Windows-x64.zip'
+          Compress-Archive -LiteralPath (Split-Path $exe) -DestinationPath $zip -Force
+          if ((Get-Item -LiteralPath $zip).Length -lt 1MB) { throw 'zip too small' }
+          Get-FileHash -Algorithm SHA256 -LiteralPath $zip
+          exit 0
+
+      - name: Upload distribution
+        uses: actions/upload-artifact@v7
+        with:
+          name: xbench-fp-remover-windows-x64
+          path: Xbench误报清理工具-Windows-x64.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
