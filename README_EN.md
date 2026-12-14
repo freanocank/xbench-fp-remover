@@ -16,6 +16,8 @@ Apply decisions from a reviewed Xbench report to a second workbook. You need **t
 
 The source text, target text and check type must all match. The tool also removes headings left without entries. It recognizes `误报` and `false positive` within comments, and `FP` or `FE` as separate tokens, ignoring case.
 
+For illustrated instructions in Chinese, download the [PM guide](docs/Xbench误报清理工具_PM使用文档.html) and open the HTML file in a browser.
+
 ## File formats
 
 - `.xlsx` works without Excel or WPS.
