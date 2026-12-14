@@ -4,35 +4,13 @@
 
 从 Xbench QA 报告中批量删除已标记为误报的条目，保留原文件格式与样式。
 
-## 目录结构
+先准备两份报告。**对照文件**里要有审校人员标好的误报，**待处理文件**是要清理的报告。还没有人工标记时，可以先用[误报筛查工具](https://github.com/freanocank/xbench-fp-filter)辅助判断。
 
-| 路径 | 用途 |
-|------|------|
-| `run.bat` | 普通用户备用启动入口，优先运行已打包 exe |
-| `build_exe.bat` | 技术人员打包入口 |
-| `remove_fp.py` | 核心清理逻辑、命令行入口和双击交互入口 |
-| `tools/` | 打包辅助脚本和 macOS `.xls` 测试入口 |
-| `input/` / `output/` | 示例输入和输出 |
-| `docs/操作指南.md` | 用户与技术人员操作说明 |
-| `docs/开发文档.md` | 架构、匹配规则、格式适配、事务安全与构建维护说明 |
-| `docs/测试用例文档.md` | 自动化、真实文件回归和 Windows Excel/WPS 验收用例 |
-| `docs/Xbench误报清理工具_PM使用文档.html` | 面向 PM 的图文操作指南 |
-| `tests/` | 自动化测试 |
+## 清理第一份报告
 
-## 普通用户使用
+有安装包时，双击 `dist\Xbench误报清理工具\Xbench误报清理工具.exe`。从 GitHub 下载源码后，可以在安装了 Python 3.9 或更新版本的 Windows 上运行 `run.bat`。处理 `.xls` 还需要 Excel 或 WPS。
 
-双击：
-
-```
-dist\Xbench误报清理工具\Xbench误报清理工具.exe
-```
-
-按提示拖入两个文件：
-
-1. 对照文件：Comments 列已经标了“误报 / FP / False Positive / FE”
-2. 待处理文件：需要清理误报的 Xbench 报告
-
-结果文件会保存在待处理文件旁边，文件名增加 `_cleaned`。原文件不变。
+先拖入对照文件，再拖入待处理文件。完成后，在待处理文件旁打开文件名带 `_cleaned` 的副本，核对删除行数。两份原文件都保留。详见[操作指南](docs/操作指南.md)。
 
 ## 原理
 
@@ -53,6 +31,21 @@ dist\Xbench误报清理工具\Xbench误报清理工具.exe
 - `.xls` 文件写入仍需要本机安装 Microsoft Excel 或 WPS，并能正常使用 COM
 - `.xlsx` 文件不需要 Excel/WPS
 - 找不到 exe 时，`run.bat` 才使用宿主 Python 创建项目本地 `.venv`；启动前会清空 `PYTHONHOME` 和 `PYTHONPATH`，不会复用 agent 注入的 site-packages
+
+## 目录结构
+
+| 路径 | 用途 |
+|------|------|
+| `run.bat` | 普通用户备用启动入口，优先运行已打包 exe |
+| `build_exe.bat` | 技术人员打包入口 |
+| `remove_fp.py` | 核心清理逻辑、命令行入口和双击交互入口 |
+| `tools/` | 打包辅助脚本和 macOS `.xls` 测试入口 |
+| `input/` / `output/` | 示例输入和输出 |
+| `docs/操作指南.md` | 用户与技术人员操作说明 |
+| `docs/开发文档.md` | 架构、匹配规则、格式适配、事务安全与构建维护说明 |
+| `docs/测试用例文档.md` | 自动化、真实文件回归和 Windows Excel/WPS 验收用例 |
+| `docs/Xbench误报清理工具_PM使用文档.html` | 面向 PM 的图文操作指南 |
+| `tests/` | 自动化测试 |
 
 ## 生成 exe（技术人员）
 

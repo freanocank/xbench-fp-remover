@@ -6,36 +6,26 @@
 
 [中文](README.md) | English
 
-## Overview
+Apply decisions from a reviewed Xbench report to a second workbook. You need **two files**. If nobody has reviewed the warnings yet, start with [Xbench FP Filter](https://github.com/freanocank/xbench-fp-filter).
 
- Xbench false-positive removal tool that batch-deletes flagged QA entries from pending files while preserving file formatting and styles.
+## Clean a report on Windows
 
-## Key Capabilities
+1. Open `Xbench误报清理工具.exe` in the packaged build. From a source checkout, use `run.bat` with Python 3.9 or newer.
+2. Supply the reference workbook first. Its `Comments` column must identify the false positives.
+3. Supply the report to clean. Open the new `_cleaned` file next to it and check the removal count. The two inputs stay unchanged.
 
-- Reads reports with flagged false positives.
-- Deletes matching entries from pending files in batch.
-- Preserves original Excel formatting and styles where possible.
+The source text, target text and check type must all match. The tool also removes headings left without entries. It recognizes `误报` and `false positive` within comments, and `FP` or `FE` as separate tokens, ignoring case.
 
-## Usage
+## File formats
 
- Prepare pending files and false-positive marker reports according to the README, then run the cleanup script.
+- `.xlsx` works without Excel or WPS.
+- `.xls` requires Excel or WPS with working COM support on Windows. Run `run.bat --diagnose-com` if writing fails.
+- The macOS test helper converts legacy files through LibreOffice. Check the formatting after conversion.
 
-## Notes
+## Command line
 
- Back up original QA files before cleanup.
-
-## Command and Configuration Reference
-
-The following code blocks keep commands, paths, filenames, and configuration keys literal; explanatory comments are translated for the English README.
-
-```
-pip install -r requirements.txt
+```bat
+run.bat --ref "reviewed.xls" --input "report.xls"
 ```
 
-```
-python remove_fp.py --ref <reference-file> --input <input-file> [--output <output-path>]
-```
-
-```
-python remove_fp.py --ref "modified-Xbench_QA.xls" --input "Xbench_QA.xls"
-```
+An optional `--output` must use the input format and a path different from both inputs. See the [Chinese instructions](docs/操作指南.md) for packaging and troubleshooting.
